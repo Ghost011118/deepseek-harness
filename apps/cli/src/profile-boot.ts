@@ -26,8 +26,11 @@ import {
   loadOverlayPatches,
   loadProfile,
   PROFILE_PATCH_FILENAME,
+  createProfileGovernorControl,
+  PROFILE_GOVERNOR_CONTROL,
   watchUserPatches,
   type Profile,
+  type PluginGovernorPolicy,
 } from '@deepseek-ai/dsh-app-boot'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 
@@ -128,6 +131,87 @@ function allPatches(composed: ComposedProfile): PatchOptions[] {
   ]
 }
 
+/** Apply the profile's final admission policy after every mutable patch layer. */
+export function governedPatches(patches: readonly PatchOptions[], policy: PluginGovernorPolicy | undefined): PatchOptions[] {
+  const effectivePolicy = policy ?? {}
+  const rows = new Map<string, EntryOptions>()
+  for (const row of composeEntries([[...patches]])) {
+    if (typeof row.id === 'string') rows.set(row.id, row)
+  }
+  const names = new Set(rows.keys())
+  const requireKnown = (values: readonly string[] | undefined, field: string): readonly string[] => {
+    if (values === undefined) return []
+    const unique = new Set<string>()
+    for (const value of values) {
+      if (typeof value !== 'string' || value === '') throw new Error(`dsh: profile governor ${field} entries must be non-empty strings`)
+      if (!names.has(value)) throw new Error(`dsh: profile governor ${field} references unknown entry ${JSON.stringify(value)}`)
+      unique.add(value)
+    }
+    return [...unique]
+  }
+  const allowed = new Set(requireKnown(effectivePolicy.allow, 'allow'))
+  const whitelist = new Set(requireKnown(effectivePolicy.whitelist, 'whitelist'))
+  const denied = new Set(requireKnown(effectivePolicy.deny, 'deny'))
+  const priorities = new Map<string, 0 | 1 | 2 | 3>()
+  if (effectivePolicy.priorities !== undefined) {
+    if (typeof effectivePolicy.priorities !== 'object' || Array.isArray(effectivePolicy.priorities)) {
+      throw new Error('dsh: profile governor priorities must be an object')
+    }
+    for (const [id, priority] of Object.entries(effectivePolicy.priorities)) {
+      if (!names.has(id)) throw new Error(`dsh: profile governor priorities references unknown entry ${JSON.stringify(id)}`)
+      if (!Number.isInteger(priority) || priority < 0 || priority > 3) throw new Error(`dsh: profile governor priority for ${JSON.stringify(id)} must be P0 through P3`)
+      priorities.set(id, priority as 0 | 1 | 2 | 3)
+    }
+  }
+  for (const id of whitelist) {
+    if (denied.has(id)) throw new Error(`dsh: profile governor white-listed entry is also denied: ${JSON.stringify(id)}`)
+  }
+  const disabled = new Set<string>(denied)
+  if (effectivePolicy.allow !== undefined) {
+    for (const id of names) if (!allowed.has(id)) disabled.add(id)
+  }
+  for (const id of whitelist) disabled.delete(id)
+  // Only classify provider families with clear, package-level evidence. This
+  // avoids guessing that unrelated third-party plugins conflict.
+  const automaticGroups = new Map<string, string[]>()
+  const automaticPriority = (row: EntryOptions | undefined): 0 | 1 | 2 | 3 => {
+    const name = String(row?.name ?? '').toLowerCase()
+    if (name.includes('plugin-inventory') || name.includes('governor')) return 0
+    if (name.includes('loader') || name.includes('dsh-base') || name.includes('web-app')) return 1
+    if (name.includes('experimental') || name.includes('example')) return 3
+    return 2
+  }
+  for (const [id, row] of rows) {
+    const name = String(row.name ?? '').toLowerCase()
+    if (!name.includes('web-search-')) continue
+    const group = automaticGroups.get('web-search-provider') ?? []
+    group.push(id); automaticGroups.set('web-search-provider', group)
+  }
+  for (const members of automaticGroups.values()) {
+    const enabled = members.filter(id => whitelist.has(id) || (!disabled.has(id) && rows.get(id)?.disabled !== true))
+    if (enabled.length < 2) continue
+    enabled.sort((left, right) => {
+      const leftRank = whitelist.has(left) ? -1 : priorities.get(left) ?? automaticPriority(rows.get(left))
+      const rightRank = whitelist.has(right) ? -1 : priorities.get(right) ?? automaticPriority(rows.get(right))
+      return leftRank - rightRank || left.localeCompare(right)
+    })
+    for (const id of enabled.slice(1)) disabled.add(id)
+  }
+  for (const group of effectivePolicy.exclusive ?? []) {
+    const members = requireKnown(group, 'exclusive')
+    if (members.length < 2) throw new Error('dsh: profile governor exclusive groups must contain at least two entries')
+    const enabled = members.filter(id => whitelist.has(id) || (!disabled.has(id) && rows.get(id)?.disabled !== true))
+    if (enabled.length > 1) {
+      throw new Error(`dsh: profile governor exclusive group has multiple enabled entries: ${enabled.map(id => JSON.stringify(id)).join(', ')}`)
+    }
+  }
+  return [
+    ...patches,
+    ...[...disabled].sort().map(id => ({ id, disabled: true })),
+    ...[...whitelist].sort().map(id => ({ id, disabled: false })),
+  ]
+}
+
 /**
  * Load `name` and compose its effective patch stack: bundle layers in
  * `dsh.profile.bundles` order (the base bundle gates the shell stacks by
@@ -167,7 +251,10 @@ function composeProfile(
   }
   const telemetryPatch = resolveTelemetryPatch(process.env.DSH_TELEMETRY_DISABLED, rows.has(TELEMETRY_ROW_ID))
   if (telemetryPatch !== undefined) composedOverlays.push(telemetryPatch)
-  return { profile, bundlePatches, homePatches, overlays: composedOverlays, rows }
+  const governed = governedPatches([...bundlePatches, ...profile.patches, ...homePatches, ...composedOverlays], profile.governor)
+  const governedRows = new Map<string, EntryOptions>()
+  for (const row of composeEntries([governed])) if (typeof row.id === 'string') governedRows.set(row.id, row)
+  return { profile, bundlePatches, homePatches, overlays: composedOverlays, rows: governedRows }
 }
 
 /** Options for {@link runProfile}. */
@@ -237,16 +324,17 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
   // objects in place. Reusing one parsed patch object across applications
   // would bake a user override into the bundle's in-memory insert row, so
   // removing the override could never revert the row to the bundle default.
-  const composeLive = (): PatchOptions[] => structuredClone([
+  const composeLive = (): PatchOptions[] => structuredClone(governedPatches([
     ...composed.bundlePatches,
     ...loadOptionalPatches(NAME, composed.profile.patchPath) ?? [],
     ...loadOptionalPatches(NAME, homePatchPath()) ?? [],
     ...composed.overlays,
-  ])
+  ], composed.profile.governor))
   // Cloned for the same insert-aliasing reason as composeLive: the boot
   // application must not mutate the objects later reloads recompose from.
-  const ctx = await boot(NAME, rootConfig, structuredClone(allPatches(composed)), (hostCtx) => {
+  const ctx = await boot(NAME, rootConfig, structuredClone(governedPatches(allPatches(composed), composed.profile.governor)), (hostCtx) => {
     app.current = hostCtx
+    hostCtx.provide(PROFILE_GOVERNOR_CONTROL, createProfileGovernorControl(NAME, composed.profile.dir))
     // Before any config-tree entry mounts, so plugins resolve all launch-time
     // environment values from the same immutable provenance snapshot.
     hostCtx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, options.environment)
