@@ -27,6 +27,7 @@ import {
   existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
+import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
 import { applyEntryPatches, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
@@ -50,6 +51,42 @@ export interface DshProfileManifest {
   bundles?: string[]
 }
 
+/** Result of installing one curated package into the active Profile. */
+export interface ProfilePluginInstallReceipt {
+  /** Package name written to the Profile dependency manifest. */
+  packageName: string
+  /** Exact version read back from the installed package manifest. */
+  version: string
+  /** Profile composition is re-read only after the current process restarts. */
+  restartRequired: true
+}
+
+/** Trusted Host bridge for Profile-local package installation. */
+export interface ProfilePluginControl {
+  /** Names currently declared in the Profile's dependency manifest. */
+  installed(): readonly string[]
+  /** Install one validated registry package through the owning launcher. */
+  install(request: ProfilePluginInstallRequest, signal?: AbortSignal): Promise<ProfilePluginInstallReceipt>
+}
+
+/** Host-owned exact install target; browser callers never construct this. */
+export interface ProfilePluginInstallRequest {
+  /** Expected package name, used to reject an unrelated installed artifact. */
+  packageName: string
+  /** Immutable npm version or GitHub commit spec selected by the Host catalog. */
+  installSpec: string
+  /** Exact npm version when the install target came from the registry. */
+  expectedVersion?: string
+}
+
+/** Bounded package-manager result returned by the launcher subprocess seam. */
+export interface ProfilePluginCommandResult {
+  exitCode: number
+  diagnostic?: string
+}
+
+/** Context service name for Profile-local plugin installation. */
+export const PROFILE_PLUGIN_CONTROL = 'profilePluginControl'
 /**
  * The profile-launcher slice of the `dsh`-owned package.json section. A
  * manifest may declare both roles; other consumers own additional keys.
@@ -285,6 +322,91 @@ export function writeProfileManifest(dir: string, manifest: ProfileManifest): vo
   writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest, undefined, 2) + '\n')
 }
 
+/**
+ * Bind the active Profile manifest to the launcher's package installer.
+ * The callback owns process execution; this bridge validates the package name,
+ * rejects a failed install, and publishes state only after the child succeeds.
+ * @param binName - diagnostic prefix.
+ * @param dir - active Profile directory.
+ * @param installPackage - launcher-owned package installation callback.
+ * @returns a Profile-local install control.
+ */
+export function createProfilePluginControl(
+  binName: string,
+  dir: string,
+  runPluginCommand: (args: readonly string[], signal?: AbortSignal) => Promise<ProfilePluginCommandResult>,
+): ProfilePluginControl {
+  return {
+    installed: () => Object.keys(readProfileManifest(binName, dir).dependencies ?? {}),
+    install: (request, signal) => withFileLock(join(dir, 'package.json'), async () => {
+      const { packageName, installSpec, expectedVersion } = request
+      if (!/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(packageName)) {
+        throw new Error(`${binName}: marketplace package name is invalid`)
+      }
+      if (expectedVersion !== undefined && !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(expectedVersion)) {
+        throw new Error(`${binName}: marketplace package version is not exact`)
+      }
+      const exactNpm = `${packageName}@${expectedVersion ?? ''}`
+      const exactGit = /^github:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[a-f0-9]{40}$/.test(installSpec)
+      if ((expectedVersion === undefined || installSpec !== exactNpm) && !exactGit) {
+        throw new Error(`${binName}: marketplace install target is not immutable`)
+      }
+      const before = new Set(Object.keys(readProfileManifest(binName, dir).dependencies ?? {}))
+      const beforeManifest = readFileSync(join(dir, 'package.json'), 'utf8')
+      const lockPath = join(dir, 'pnpm-lock.yaml')
+      const beforeLock = existsSync(lockPath) ? readFileSync(lockPath, 'utf8') : undefined
+      const restoreFiles = async (): Promise<void> => {
+        await writeFileAtomic(join(dir, 'package.json'), beforeManifest, { mode: 0o600 })
+        if (beforeLock === undefined) {
+          if (existsSync(lockPath)) unlinkSync(lockPath)
+        } else {
+          await writeFileAtomic(lockPath, beforeLock, { mode: 0o600 })
+        }
+      }
+      if (before.has(packageName)) throw new Error(`${binName}: marketplace plugin is already installed`)
+      const result = await runPluginCommand(['add', installSpec], signal)
+      if (result.exitCode !== 0) {
+        await restoreFiles()
+        throw new Error(`${binName}: plugin installation failed with exit code ${result.exitCode}${result.diagnostic === undefined ? '' : `: ${result.diagnostic}`}`)
+      }
+      const after = readProfileManifest(binName, dir)
+      const added = Object.keys(after.dependencies ?? {}).filter(name => !before.has(name))
+      const actualName = added.length === 1 ? added[0] : undefined
+      let failure: Error | undefined
+      if (actualName === undefined || actualName !== packageName) {
+        failure = new Error(`${binName}: plugin installation did not commit the expected dependency`)
+      } else {
+        try {
+          const packageDir = resolveBundleDir(binName, actualName, join(dir, 'package.json'), dir)
+          const manifest = readProfileManifest(binName, packageDir) as ProfileManifest & { version?: unknown }
+          const version = manifest.version
+          const patch = manifest.dsh?.bundle?.patch
+          if (typeof version !== 'string' || version === '') throw new Error('installed package has no version')
+          if (expectedVersion !== undefined && version !== expectedVersion) throw new Error('installed package version differs from the selected version')
+          if (typeof patch !== 'string' || patch === '' || !existsSync(join(packageDir, patch))) {
+            throw new Error('installed package does not contain its declared dsh bundle patch')
+          }
+          if (!(after.dsh?.profile?.bundles ?? []).includes(actualName)) {
+            throw new Error('installed package was not reconciled into the Profile bundle list')
+          }
+          return { packageName: actualName, version, restartRequired: true }
+        } catch (error) {
+          failure = error instanceof Error ? error : new Error(String(error))
+        }
+      }
+      if (actualName !== undefined) {
+        const rollback = await runPluginCommand(['remove', actualName], AbortSignal.timeout(60_000))
+        await restoreFiles()
+        if (rollback.exitCode !== 0) {
+          throw new Error(`${failure.message}; rollback also failed`)
+        }
+      } else {
+        await restoreFiles()
+      }
+      throw failure
+    }),
+  }
+}
 /** Return whether two bundle lists have the same values in the same order. */
 function sameBundles(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index])

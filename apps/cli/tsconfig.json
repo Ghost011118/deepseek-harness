@@ -21,6 +21,12 @@
       "path": "../../packages/boot/app-boot"
     },
     {
+      "path": "../../packages/util/atomic-write"
+    },
+    {
+      "path": "../../packages/subprocess/subprocess"
+    },
+    {
       "path": "../../packages/boot/cmdline"
     },
     {

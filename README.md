@@ -36,6 +36,17 @@ pnpm dsh web
 
 `pnpm run build` prepares the repository artifacts. `pnpm dsh web` uses those built artifacts without rebuilding.
 
+## Discover and install plugins
+
+Open **Settings → Plugins → Marketplace** to extend dsh without leaving the Web UI. The built-in marketplace refreshes its GitHub-backed catalog in the background when dsh starts, then lets you:
+
+- search by name or function, filter by category, and sort by stars, recent heat, or latest update;
+- describe what you need in plain language and rank matching plugins locally, with no LLM API call;
+- review the repository, exact package version or GitHub commit, and Host privilege warning before confirming installation;
+- support maintainers with a GitHub star—GitHub connection is requested only when you click the star control, and is never required for browsing or installation.
+
+See the [Web UI guide](docs/user/guide/index.md#discover-and-install-plugins) for the full workflow.
+
 ## Community and support
 
 - Feel free to submit feedback or bug reports through [GitHub Discussions](https://github.com/deepseek-ai/deepseek-harness/discussions).

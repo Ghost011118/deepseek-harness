@@ -2,13 +2,17 @@
 
 English | [中文](README.zh.md)
 
-Read-only **Plugin list** tab for Web Settings. The browser plugin registers one localized `settings.plugins.tab` contribution with id `all`; the Plugins section owns the navigation entry and tab chrome. It performs no Remote read during plugin activation. Selecting the tab for the first time mounts it and lazily calls `ctx.remote.pluginInventory.list()` through [`api-remotes`](../../api/remotes/README.md).
+Web Settings contributions for the Plugins section: the read-only **Plugin list** tab (`all`) and **Marketplace** (`marketplace`). The Host starts one GitHub-backed catalog refresh in the background at DSH startup; the lazily mounted Marketplace reads the current snapshot and can explicitly retry a failed refresh.
 
-The tab renders a searchable two-column catalog of compact disclosure cards. Each collapsed card uses the short module name as its title and a small effective-enablement tag; enabled entries also show a colored root-fiber status dot. Expanding one card reveals its Loader-tree entry id without a redundant field label, followed by the effective configuration and, for enabled entries, Cordis status. Disabled entries omit the redundant unmounted runtime state. The entry id remains the React key, disclosure identity, detail value, and an additional search target; it is never classified by string shape. Loading, empty, no-match, and generic failure states stay local to the mounted component, and a failed read can be retried without exposing transport details. The registration uses `ctx.slots.inject()`, so it follows late tab declaration, redeclaration, locale changes, and teardown without importing the section owner.
+The Marketplace supports text and category filters plus stars, recent heat, and recent-update sorting. A separate requirement field ranks the cached entries with deterministic bilingual lexical matching: typing and submitting a need make no LLM or network request. Installing a plugin requires confirmation and shows card-local progress or failure.
+
+Browsing, searching, requirement matching, and installation never request a GitHub credential. The first click on a star control is the only credential check. If `GITHUB_TOKEN` is absent, an optional connection dialog appears; the user may cancel without affecting any other Marketplace feature. Saving a token uses the shared credential API, synchronizes the viewer's stars, and resumes the pending star. Later clicks star or unstar through the Host Remote.
+
+The list tab remains a searchable two-column catalog of current Loader entries. Registrations use `ctx.slots.inject()`, so they follow late tab declaration, redeclaration, locale changes, and teardown without importing the section owner.
 
 ## Model Experience
 
-None, as this package only visualizes a Host-owned deployment snapshot in browser Settings and registers nothing model-facing.
+None, as Marketplace requirement matching is deliberately local and deterministic and the package registers nothing model-facing.
 
 #### KV Cache effect
 
@@ -16,5 +20,6 @@ None; this package neither assembles nor sends a provider request.
 
 ## Known Limitations and Deferred Work
 
-- **One snapshot per Settings mount or retry** — the tab does not subscribe to Loader changes or automatically refetch after reconnect; switching tabs preserves the current snapshot, while reopening Settings obtains a new one.
-- **Read-only Loader view** — local search does not add provenance, current-browser activation diagnosis, grouping by source, or plugin mutation controls.
+- **One automatic refresh per DSH startup** — the Host starts exactly one background refresh. A user can explicitly retry a failed refresh from the Marketplace error state.
+- **GitHub tokens are user supplied** — this surface stores a personal access token only after an explicit star click; it does not implement OAuth itself.
+- **Restart required after installation** — an installed package joins the active Profile after the next DSH start; the Marketplace does not mutate the live Loader tree.

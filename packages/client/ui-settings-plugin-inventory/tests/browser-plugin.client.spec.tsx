@@ -9,11 +9,18 @@ import { usePinnedBrowserLanguages } from '@deepseek-ai/dsh-client-test-runtime'
 import { apply, inject, NS } from '../src/client/index.ts'
 import { PluginInventorySettingsTab } from '../src/client/PluginInventorySettingsTab.tsx'
 import type { PluginInventorySettingsTabInjected } from '../src/client/PluginInventorySettingsTab.tsx'
+import { PluginMarketplaceSettingsTab } from '../src/client/PluginMarketplaceSettingsTab.tsx'
+import type { PluginMarketplaceSettingsTabInjected } from '../src/client/PluginMarketplaceSettingsTab.tsx'
 
 usePinnedBrowserLanguages('zh-CN')
 afterEach(cleanup)
 
 const EMPTY = { entries: [] }
+const EMPTY_MARKETPLACE = {
+  entries: [], categories: [], fetchedAt: '2026-08-27T00:00:00.000Z',
+  registryUpdatedAt: '2026-08-27T00:00:00.000Z', catalogRevision: 'a'.repeat(64),
+  stale: false, githubEnrichment: 'partial' as const,
+}
 type ListResult =
   | { readonly ok: true; readonly value: typeof EMPTY }
   | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } }
@@ -31,8 +38,22 @@ async function bench() {
   new RemoteService(ctx)
   const list = vi.fn<() => Promise<ListResult>>()
     .mockResolvedValue({ ok: true, value: EMPTY })
-  ctx.provide('remote.pluginInventory', { list })
-  return { ctx, slots: ctx.get('slots') as SlotRegistry, locale, list }
+  const marketplace = vi.fn().mockResolvedValue({ ok: true, value: EMPTY_MARKETPLACE })
+  const installMarketplacePlugin = vi.fn().mockResolvedValue({ ok: true, value: {} })
+  const viewerStars = vi.fn().mockResolvedValue({ ok: true, value: { pluginIds: [] } })
+  const setMarketplaceStar = vi.fn().mockResolvedValue({ ok: true, value: {} })
+  const credentials = {
+    describe: vi.fn().mockResolvedValue({ result: { ok: true, value: { credentials: {} } } }),
+    set: vi.fn().mockResolvedValue({ result: { ok: true, value: {} } }),
+  }
+  ctx.provide('connection', { api: { credentials } })
+  ctx.provide('remote.pluginInventory', {
+    list, marketplace, installMarketplacePlugin, viewerStars, setMarketplaceStar,
+  })
+  return {
+    ctx, slots: ctx.get('slots') as SlotRegistry, locale, list,
+    marketplace, installMarketplacePlugin, viewerStars, setMarketplaceStar, credentials,
+  }
 }
 
 function declare(slots: SlotRegistry): () => void {
@@ -44,10 +65,10 @@ function declare(slots: SlotRegistry): () => void {
 
 describe('ui-settings-plugin-inventory browser plugin', () => {
   it('declares only the services used by the Settings Remote contribution', () => {
-    expect(inject).toEqual(['slots', 'locale', 'remote', 'remote.pluginInventory'])
+    expect(inject).toEqual(['slots', 'locale', 'connection', 'remote', 'remote.pluginInventory'])
   })
 
-  it('registers a localized tab without reading the Remote eagerly', async () => {
+  it('keeps catalog and other Remote reads lazy while the Host refreshes independently', async () => {
     const b = await bench()
     declare(b.slots)
     await b.ctx.plugin({ inject: [...inject], apply }).await()
@@ -58,12 +79,27 @@ describe('ui-settings-plugin-inventory browser plugin', () => {
     expect(entry.locale).toBe(NS)
     expect(resolveSlotLabel(entry.options.label)).toBe('插件列表')
     expect(b.list).not.toHaveBeenCalled()
+    expect(b.marketplace).not.toHaveBeenCalled()
 
     const injected = (entry.inject as unknown as () => PluginInventorySettingsTabInjected)()
     await expect(injected.list()).resolves.toEqual(EMPTY)
     expect(b.list).toHaveBeenCalledOnce()
     b.list.mockResolvedValueOnce({ ok: false, error: { code: 'REMOTE_ERROR', message: 'unavailable' } })
     await expect(injected.list()).rejects.toThrow('pluginInventory.list failed: REMOTE_ERROR: unavailable')
+    const market = b.slots.entries('settings.plugins.tab')[1]!
+    expect(market.component).toBe(PluginMarketplaceSettingsTab)
+    expect(market.options).toMatchObject({ id: 'marketplace', order: 15 })
+    expect(resolveSlotLabel(market.options.label)).toBe('插件市场')
+    const marketInjected = (market.inject as unknown as () => PluginMarketplaceSettingsTabInjected)()
+    await expect(marketInjected.marketplace()).resolves.toEqual(EMPTY_MARKETPLACE)
+    await expect(marketInjected.marketplace()).resolves.toEqual(EMPTY_MARKETPLACE)
+    expect(b.marketplace).toHaveBeenCalledOnce()
+    await expect(marketInjected.retryMarketplace()).resolves.toEqual(EMPTY_MARKETPLACE)
+    expect(b.marketplace).toHaveBeenCalledTimes(2)
+    expect(b.marketplace).toHaveBeenLastCalledWith({ refresh: true })
+    expect(b.credentials.describe).not.toHaveBeenCalled()
+    expect(b.credentials.set).not.toHaveBeenCalled()
+    expect(b.viewerStars).not.toHaveBeenCalled()
     await b.ctx.fiber.dispose()
   })
 
@@ -74,7 +110,7 @@ describe('ui-settings-plugin-inventory browser plugin', () => {
     expect(b.slots.entries('settings.plugins.tab')).toHaveLength(0)
 
     const stop = declare(b.slots)
-    await vi.waitFor(() => { expect(b.slots.entries('settings.plugins.tab')).toHaveLength(1) })
+    await vi.waitFor(() => { expect(b.slots.entries('settings.plugins.tab')).toHaveLength(2) })
     b.locale.setLocale('en')
     expect(resolveSlotLabel(b.slots.entries('settings.plugins.tab')[0]!.options.label)).toBe('Plugin list')
 

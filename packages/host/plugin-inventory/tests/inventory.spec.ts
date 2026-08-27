@@ -23,6 +23,8 @@ async function harness(): Promise<{
   const ctx = new Context()
   contexts.push(ctx)
   await ctx.plugin(Loader)
+  ctx.provide('profilePluginControl', { installed: () => [], install: async () => ({ packageName: 'test', version: '1.0.0', restartRequired: true as const }) })
+  ctx.provide('credentials', { resolve: async () => undefined })
   ctx.loader.builtins.active = activePlugin
   ctx.loader.builtins.pending = pendingPlugin
   await ctx.plugin(PluginInventoryGateway)
@@ -31,7 +33,7 @@ async function harness(): Promise<{
 }
 
 describe('PluginInventoryGateway', () => {
-  it('publishes one direct list method under the pluginInventory namespace', async () => {
+  it('publishes inventory and marketplace methods under the pluginInventory namespace', async () => {
     const { inventory } = await harness()
     expect(inventory.typertRemote).toMatchObject({
       serviceKey: 'pluginInventory',
@@ -39,6 +41,10 @@ describe('PluginInventoryGateway', () => {
     })
     expect(remoteMethods(inventory)).toEqual([
       { method: 'list', invocation: { kind: 'direct' } },
+      { method: 'marketplace', invocation: { kind: 'direct' } },
+      { method: 'installMarketplacePlugin', invocation: { kind: 'direct' } },
+      { method: 'viewerStars', invocation: { kind: 'direct' } },
+      { method: 'setMarketplaceStar', invocation: { kind: 'direct' } },
     ])
   })
 

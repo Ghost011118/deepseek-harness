@@ -15,6 +15,7 @@ import { writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { FiberState, type Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-subprocess'
 import type { PatchOptions } from '@deepseek-ai/cordis-plugin-include'
 import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
 import {
@@ -26,6 +27,8 @@ import {
   loadOverlayPatches,
   loadProfile,
   PROFILE_PATCH_FILENAME,
+  createProfilePluginControl,
+  PROFILE_PLUGIN_CONTROL,
   watchUserPatches,
   type Profile,
 } from '@deepseek-ai/dsh-app-boot'
@@ -247,6 +250,37 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
   // application must not mutate the objects later reloads recompose from.
   const ctx = await boot(NAME, rootConfig, structuredClone(allPatches(composed)), (hostCtx) => {
     app.current = hostCtx
+    hostCtx.provide(PROFILE_PLUGIN_CONTROL, createProfilePluginControl(NAME, composed.profile.dir, async (pluginArgs, signal) => {
+      const entry = process.argv[1]
+      if (entry === undefined) throw new Error(`${NAME}: cannot locate the running CLI entry for plugin installation`)
+      const handle = hostCtx.subprocess.spawn({
+        argv: [process.execPath, ...process.execArgv, entry, 'plugin', '--profile', options.profile,
+          ...(pluginArgs[0] === 'add' ? ['add', '--save-exact', '--ignore-scripts', ...pluginArgs.slice(1)] : pluginArgs)],
+        cwd: process.cwd(),
+        stdio: {
+          stdin: 'ignore',
+          stdout: { maxBytes: 32_768 },
+          stderr: { maxBytes: 32_768 },
+        },
+        graceMs: 3_000,
+        signal,
+        // The subprocess seam deliberately scrubs every ambient DSH_* value.
+        // Re-introduce only the active Profile root plus the internal lock
+        // marker, so the child cannot silently install into the default home.
+        env: {
+          DSH_HOME: resolve(composed.profile.dir, '..', '..'),
+          DSH_PROFILE_PLUGIN_LOCK_HELD: '1',
+        },
+      })
+      const outcome = await handle.done
+      const stdout = handle.collected.stdout?.readFrom(0).text ?? ''
+      const stderr = handle.collected.stderr?.readFrom(0).text ?? ''
+      const diagnostic = [stderr, stdout].map(value => value.trim()).filter(Boolean).join('\n').slice(-4_000)
+      return {
+        exitCode: outcome.exitCode ?? 1,
+        ...diagnostic === '' ? {} : { diagnostic },
+      }
+    }))
     // Before any config-tree entry mounts, so plugins resolve all launch-time
     // environment values from the same immutable provenance snapshot.
     hostCtx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, options.environment)
