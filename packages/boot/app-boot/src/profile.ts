@@ -28,6 +28,7 @@ import {
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { randomUUID } from 'node:crypto'
 import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
 import { applyEntryPatches, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
@@ -49,6 +50,8 @@ export interface DshBundleManifest {
 export interface DshProfileManifest {
   /** Ordered bundle layer list (package names). */
   bundles?: string[]
+  /** Optional boot-time admission policy for Loader entry ids. */
+  governor?: PluginGovernorPolicy
 }
 
 /** Result of installing one curated package into the active Profile. */
@@ -87,6 +90,37 @@ export interface ProfilePluginCommandResult {
 
 /** Context service name for Profile-local plugin installation. */
 export const PROFILE_PLUGIN_CONTROL = 'profilePluginControl'
+
+/** Declarative profile policy for selecting compatible Loader entries. */
+export interface PluginGovernorPolicy {
+  /** When present, only these entry ids may start. */
+  allow?: string[]
+  /** Entry ids in the White List, enabled even when allow or deny would exclude them. */
+  whitelist?: string[]
+  /** Entry ids that must remain disabled even when another layer enables them. */
+  deny?: string[]
+  /** User-maintained conflict priority by Loader entry id. Lower values win. */
+  priorities?: Record<string, 0 | 1 | 2 | 3>
+  /** Entry-id sets of which at most one member may be enabled. */
+  exclusive?: string[][]
+}
+
+/** Runtime bridge that lets a trusted Host settings surface edit one Profile's policy. */
+export interface ProfileGovernorControl {
+  /** Read the latest policy from the Profile manifest. */
+  read(): PluginGovernorPolicy | undefined
+  /** Persist a complete policy, or clear the policy when omitted. */
+  write(policy: PluginGovernorPolicy | undefined): void
+  /** Persist a recoverable candidate for an external supervisor to apply. */
+  stage(policy: PluginGovernorPolicy | undefined): string
+  history(): readonly unknown[]
+  restorePrevious(): string
+}
+
+/** Context service name for the Profile-owned governor control bridge. */
+export const PROFILE_GOVERNOR_CONTROL = 'profileGovernorControl'
+export const PROFILE_GOVERNOR_TRANSACTION_FILENAME = '.dsh-plugin-governor-transaction.json'
+export const PROFILE_GOVERNOR_HISTORY_FILENAME = '.dsh-plugin-governor-history.jsonl'
 /**
  * The profile-launcher slice of the `dsh`-owned package.json section. A
  * manifest may declare both roles; other consumers own additional keys.
@@ -130,6 +164,8 @@ export interface Profile {
   patchPath: string
   /** The profile's own patches; empty when the file is absent. */
   patches: PatchOptions[]
+  /** Profile-owned admission policy applied after every mutable patch layer. */
+  governor?: PluginGovernorPolicy
 }
 
 /**
@@ -407,6 +443,43 @@ export function createProfilePluginControl(
     }),
   }
 }
+
+/**
+ * Bind a narrow, Profile-local read/write control for a trusted in-process
+ * settings surface. It deliberately does not mount, dispose, or restart any
+ * Loader entry; the persisted policy is admitted by the next governed boot.
+ */
+export function createProfileGovernorControl(binName: string, dir: string): ProfileGovernorControl {
+  const persist = (governor: PluginGovernorPolicy | undefined): ProfileManifest => {
+    const manifest = readProfileManifest(binName, dir)
+    const dsh = { ...manifest.dsh }; const profile = { ...dsh.profile }
+    if (governor === undefined) delete profile.governor; else profile.governor = governor
+    if (Object.keys(profile).length === 0) delete dsh.profile; else dsh.profile = profile
+    if (Object.keys(dsh).length === 0) delete manifest.dsh; else manifest.dsh = dsh
+    writeProfileManifest(dir, manifest); return manifest
+  }
+  return {
+    read: () => readProfileManifest(binName, dir).dsh?.profile?.governor,
+    write: (governor) => { persist(governor) },
+    stage: (governor) => {
+      const previous = readProfileManifest(binName, dir).dsh?.profile?.governor
+      const id = randomUUID(); persist(governor)
+      writeFileSync(join(dir, PROFILE_GOVERNOR_TRANSACTION_FILENAME), JSON.stringify({ id, previous, next: governor, requestedAt: new Date().toISOString() }) + '\n')
+      return id
+    },
+    history: () => {
+      const path = join(dir, PROFILE_GOVERNOR_HISTORY_FILENAME)
+      if (!existsSync(path)) return []
+      return readFileSync(path, 'utf8').split('\n').filter(Boolean).flatMap((line) => { try { return [JSON.parse(line)] } catch { return [] } })
+    },
+    restorePrevious: () => {
+      const items = readFileSync(join(dir, PROFILE_GOVERNOR_HISTORY_FILENAME), 'utf8').split('\n').filter(Boolean).flatMap((line) => { try { return [JSON.parse(line) as { result?: string; previous?: PluginGovernorPolicy }] } catch { return [] } })
+      const last = [...items].reverse().find(item => item.result === 'applied')
+      if (last === undefined) throw new Error(`${binName}: no previously applied governor policy to restore`)
+      return (createProfileGovernorControl(binName, dir)).stage(last.previous)
+    },
+  }
+}
 /** Return whether two bundle lists have the same values in the same order. */
 function sameBundles(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index])
@@ -521,7 +594,8 @@ export function loadProfile(
   const patches = options.userLayer !== false && existsSync(patchPath)
     ? loadOverlayPatches(binName, patchPath)
     : []
-  return { name, dir, layers, patchPath, patches }
+  const governor = manifest.dsh?.profile?.governor
+  return { name, dir, layers, patchPath, patches, ...governor === undefined ? {} : { governor } }
 }
 
 /**
