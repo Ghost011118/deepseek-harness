@@ -40,6 +40,19 @@ pnpm dsh web
 
 `pnpm run build` 会准备仓库产物。`pnpm dsh web` 会直接使用这些已构建产物，不会重新构建。
 
+<a id="discover-and-install-plugins"></a>
+
+## 发现并安装插件
+
+打开**设置 → 插件 → 插件市场**，无需离开 Web UI 即可扩展 dsh。内置插件市场会在 dsh 启动时于后台刷新 GitHub 目录，并支持：
+
+- 按名称或功能搜索、按类别筛选，以及按点星数、近期热度或最近更新排序；
+- 直接描述需求，由本地算法匹配并排序插件，全程不调用 LLM API；
+- 安装前查看仓库、精确的软件包版本或 GitHub Commit，以及 Host 权限警告，再确认安装；
+- 通过 GitHub 点星支持维护者——只有点击点星控件时才会请求连接 GitHub，浏览和安装始终不要求登录。
+
+完整操作流程参见 [Web UI 指南](docs/user/guide/index.zh.md#discover-and-install-plugins)。
+
 ## 社区与支持
 
 - 欢迎通过 [GitHub Discussions](https://github.com/deepseek-ai/deepseek-harness/discussions) 提交反馈或 bug 报告。

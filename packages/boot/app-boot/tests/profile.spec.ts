@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   composeEntries,
+  createProfilePluginControl,
   healProfilesModuleFallback,
   initProfile,
   loadProfile,
@@ -80,6 +81,51 @@ describe('manifest round-trip', () => {
     writeFileSync(join(dir, 'package.json'), '[]')
     expect(() => readProfileManifest('t', dir)).toThrow('must hold a JSON object')
     expect(() => readProfileManifest('t', join(dir, 'nope'))).toThrow('failed to read profile manifest')
+  })
+})
+
+describe('Profile plugin control', () => {
+  it('lists dependencies and publishes only a committed package installation', async () => {
+    const dir = tmp()
+    writeProfileManifest(dir, { name: 'p', dependencies: { existing: '1.0.0' } })
+    const attempts: string[] = []
+    const control = createProfilePluginControl('t', dir, async (args) => {
+      const packageName = '@scope/market-plugin'
+      attempts.push(args.join(' '))
+      const manifest = readProfileManifest('t', dir)
+      manifest.dependencies = { ...manifest.dependencies, [packageName]: '1.0.0' }
+      manifest.dsh = { profile: { bundles: [packageName] } }
+      writeProfileManifest(dir, manifest)
+      const packageDir = join(dir, 'node_modules', '@scope', 'market-plugin')
+      mkdirSync(packageDir, { recursive: true })
+      writeFileSync(join(packageDir, 'package.json'), JSON.stringify({
+        name: packageName, version: '1.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } },
+      }))
+      writeFileSync(join(packageDir, 'cordis.patch.yml'), '[]\n')
+      return { exitCode: 0 }
+    })
+    expect(control.installed()).toEqual(['existing'])
+    await expect(control.install({
+      packageName: '@scope/market-plugin',
+      installSpec: '@scope/market-plugin@1.0.0',
+      expectedVersion: '1.0.0',
+    })).resolves.toEqual({
+      packageName: '@scope/market-plugin',
+      version: '1.0.0',
+      restartRequired: true,
+    })
+    expect(attempts).toEqual(['add @scope/market-plugin@1.0.0'])
+    expect(control.installed()).toEqual(['existing', '@scope/market-plugin'])
+  })
+
+  it('rejects option-shaped names and failed or non-committing installers', async () => {
+    const dir = tmp()
+    writeProfileManifest(dir, { name: 'p', dependencies: {} })
+    const failed = createProfilePluginControl('t', dir, async () => ({ exitCode: 2 }))
+    await expect(failed.install({ packageName: '--workspace-root', installSpec: '--workspace-root@1.0.0', expectedVersion: '1.0.0' })).rejects.toThrow('package name is invalid')
+    await expect(failed.install({ packageName: 'valid-name', installSpec: 'valid-name@1.0.0', expectedVersion: '1.0.0' })).rejects.toThrow('exit code 2')
+    const noCommit = createProfilePluginControl('t', dir, async () => ({ exitCode: 0 }))
+    await expect(noCommit.install({ packageName: 'valid-name', installSpec: 'valid-name@1.0.0', expectedVersion: '1.0.0' })).rejects.toThrow('expected dependency')
   })
 })
 

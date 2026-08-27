@@ -1,12 +1,25 @@
-/** Read-only Host plugin inventory registered into Web Settings. */
+/** Host plugin inventory and marketplace registered into Web Settings. */
 
+import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import { PluginInventorySettingsTab, type PluginInventorySettingsTabInjected } from './PluginInventorySettingsTab.tsx'
+import {
+  PluginMarketplaceSettingsTab,
+  type MarketplaceSnapshot,
+  type PluginMarketplaceSettingsTabInjected,
+} from './PluginMarketplaceSettingsTab.tsx'
 import { en, zh, type PluginInventoryLocaleKey } from './locales.ts'
 
 export type { PluginInventorySettingsTabInjected, PluginInventorySettingsTabProps } from './PluginInventorySettingsTab.tsx'
+export type {
+  MarketplaceCategory,
+  MarketplacePlugin,
+  MarketplaceSnapshot,
+  PluginMarketplaceSettingsTabInjected,
+  PluginMarketplaceSettingsTabProps,
+} from './PluginMarketplaceSettingsTab.tsx'
 export type { PluginInventoryLocaleKey } from './locales.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -20,13 +33,20 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 export const NS = 'settings.pluginInventory'
 
 /** Services required by the Settings registration and generated Remote face. */
-export const inject = ['slots', 'locale', 'remote', 'remote.pluginInventory']
+export const inject = ['slots', 'locale', 'connection', 'remote', 'remote.pluginInventory']
+
+const GITHUB_TOKEN = 'GITHUB_TOKEN'
+
+function marketplaceError(method: string, error: { readonly code: string; readonly message: string }): Error {
+  return new Error(`pluginInventory.${method} failed: ${error.code}: ${error.message}`)
+}
 
 /** Contribute the lazy inventory tab to the Plugins settings section. */
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'ui-settings-plugin-inventory: dictionaries')
 
   const t = ctx.locale.bind(NS)
+  const { api } = ctx.get('connection') as ConnectionHandle
   const list: PluginInventorySettingsTabInjected['list'] = async () => {
     const result = await ctx.remote.pluginInventory.list()
     if (!result.ok) {
@@ -36,6 +56,40 @@ export function apply(ctx: ClientContext): void {
   }
   const injected = (): PluginInventorySettingsTabInjected => ({ list })
 
+  const readMarketplace = async (refresh: boolean): Promise<MarketplaceSnapshot> => {
+    const result = await ctx.remote.pluginInventory.marketplace({ refresh })
+    if (!result.ok) throw marketplaceError('marketplace', result.error)
+    return result.value
+  }
+  let marketplaceCache: Promise<MarketplaceSnapshot> | undefined
+  const marketplace: PluginMarketplaceSettingsTabInjected['marketplace'] = () =>
+    marketplaceCache ??= readMarketplace(false)
+  const retryMarketplace: PluginMarketplaceSettingsTabInjected['retryMarketplace'] = () =>
+    marketplaceCache = readMarketplace(true)
+  const install: PluginMarketplaceSettingsTabInjected['install'] = async (pluginId, catalogRevision) => {
+    const result = await ctx.remote.pluginInventory.installMarketplacePlugin({ pluginId, catalogRevision })
+    if (!result.ok) throw marketplaceError('installMarketplacePlugin', result.error)
+  }
+  const describeGitHubCredential: PluginMarketplaceSettingsTabInjected['describeGitHubCredential'] = async () => {
+    const response = await api.credentials.describe({ refs: [GITHUB_TOKEN] })
+    if (!response.result.ok) throw new Error(response.result.error.message)
+    const credential = response.result.value.credentials[GITHUB_TOKEN]
+    return { configured: credential?.configured ?? false, writable: credential?.writable ?? true }
+  }
+  const setGitHubCredential: PluginMarketplaceSettingsTabInjected['setGitHubCredential'] = async (token) => {
+    const response = await api.credentials.set({ ref: GITHUB_TOKEN, value: token })
+    if (!response.result.ok) throw new Error(response.result.error.message)
+  }
+  const viewerStars: PluginMarketplaceSettingsTabInjected['viewerStars'] = async () => {
+    const result = await ctx.remote.pluginInventory.viewerStars()
+    if (!result.ok) throw marketplaceError('viewerStars', result.error)
+    return result.value.pluginIds
+  }
+  const setStar: PluginMarketplaceSettingsTabInjected['setStar'] = async (pluginId, starred) => {
+    const result = await ctx.remote.pluginInventory.setMarketplaceStar({ pluginId, starred })
+    if (!result.ok) throw marketplaceError('setMarketplaceStar', result.error)
+  }
+
   ctx.slots.inject('settings.plugins.tab', () => ctx.slots.register({
     name: 'settings.plugins.tab',
     id: 'all',
@@ -44,4 +98,15 @@ export function apply(ctx: ClientContext): void {
     locale: NS,
     inject: injected,
   }, PluginInventorySettingsTab))
+  ctx.slots.inject('settings.plugins.tab', () => ctx.slots.register({
+    name: 'settings.plugins.tab',
+    id: 'marketplace',
+    order: 15,
+    label: () => t('marketplaceTab'),
+    locale: NS,
+    inject: () => ({
+      marketplace, retryMarketplace, install, describeGitHubCredential,
+      setGitHubCredential, viewerStars, setStar,
+    }),
+  }, PluginMarketplaceSettingsTab))
 }

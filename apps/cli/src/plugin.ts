@@ -11,6 +11,7 @@
  */
 
 import { spawnSync } from 'node:child_process'
+import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import {
@@ -117,7 +118,7 @@ function anchorPathSpec(argument: string, cwd: string): string {
  * @param args - pnpm arguments with relative path specs anchored to the invoking directory.
  * @returns the pnpm exit code.
  */
-export function runPlugin(profile: string, args: readonly string[]): number {
+function runPluginUnlocked(profile: string, args: readonly string[]): number {
   const dir = resolveProfileDir(profile)
   if (!existsSync(join(dir, 'package.json'))) {
     initProfile(dir, PROFILE_TEMPLATES[profile] ?? DEFAULT_PROFILE_BUNDLES)
@@ -155,4 +156,15 @@ export function runPlugin(profile: string, args: readonly string[]): number {
     }
   }
   return exitCode
+}
+
+/** Run plugin reconciliation under the Profile writer lock unless an owning Host already holds it. */
+export async function runPlugin(profile: string, args: readonly string[]): Promise<number> {
+  const dir = resolveProfileDir(profile)
+  if (process.env.DSH_PROFILE_PLUGIN_LOCK_HELD === '1') return runPluginUnlocked(profile, args)
+  if (!existsSync(join(dir, 'package.json'))) {
+    initProfile(dir, PROFILE_TEMPLATES[profile] ?? DEFAULT_PROFILE_BUNDLES)
+    process.stderr.write(`${NAME}: initialized profile ${profile} at ${dir}\n`)
+  }
+  return withFileLock(join(dir, 'package.json'), () => Promise.resolve(runPluginUnlocked(profile, args)))
 }
