@@ -33,6 +33,9 @@
       "path": "../ui-slots"
     },
     {
+      "path": "../../host/plugin-inventory"
+    },
+    {
       "path": "../../runtime-diagnostics/invariants"
     }
   ]

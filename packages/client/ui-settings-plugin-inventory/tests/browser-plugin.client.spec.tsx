@@ -35,7 +35,8 @@ async function bench() {
       super(serviceCtx, 'remote')
     }
   }
-  new RemoteService(ctx)
+  const mount = vi.fn(async () => async () => {})
+  Object.assign(new RemoteService(ctx), { $mount: mount })
   const list = vi.fn<() => Promise<ListResult>>()
     .mockResolvedValue({ ok: true, value: EMPTY })
   const marketplace = vi.fn().mockResolvedValue({ ok: true, value: EMPTY_MARKETPLACE })
@@ -52,7 +53,7 @@ async function bench() {
   })
   return {
     ctx, slots: ctx.get('slots') as SlotRegistry, locale, list,
-    marketplace, installMarketplacePlugin, viewerStars, setMarketplaceStar, credentials,
+    marketplace, installMarketplacePlugin, viewerStars, setMarketplaceStar, credentials, mount,
   }
 }
 
@@ -65,13 +66,14 @@ function declare(slots: SlotRegistry): () => void {
 
 describe('ui-settings-plugin-inventory browser plugin', () => {
   it('declares only the services used by the Settings Remote contribution', () => {
-    expect(inject).toEqual(['slots', 'locale', 'connection', 'remote', 'remote.pluginInventory'])
+    expect(inject).toEqual(['slots', 'locale', 'connection', 'remote'])
   })
 
   it('keeps catalog and other Remote reads lazy while the Host refreshes independently', async () => {
     const b = await bench()
     declare(b.slots)
     await b.ctx.plugin({ inject: [...inject], apply }).await()
+    expect(b.mount).toHaveBeenCalledOnce()
 
     const entry = b.slots.entries('settings.plugins.tab')[0]!
     expect(entry.component).toBe(PluginInventorySettingsTab)

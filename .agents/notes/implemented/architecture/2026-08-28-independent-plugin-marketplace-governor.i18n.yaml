@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-08-28-independent-plugin-marketplace-governor.md
+2026-08-28-independent-plugin-marketplace-governor.md: c1716569528cfe5a84b2d4cc9ee86d994a8d5273
+2026-08-28-independent-plugin-marketplace-governor.zh.md: 4c01a54934ff4355628fe65500e28d8cd418bb0c

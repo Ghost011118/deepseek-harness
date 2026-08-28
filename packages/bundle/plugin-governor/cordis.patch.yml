@@ -1,0 +1,5 @@
+- insert:
+    - id: plugin-governor
+      name: '@deepseek-ai/dsh-host-plugin-governor'
+    - id: ui-settings-plugin-governor
+      name: '@deepseek-ai/dsh-client-ui-settings-plugin-governor'

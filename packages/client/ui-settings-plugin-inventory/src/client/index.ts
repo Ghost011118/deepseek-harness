@@ -4,6 +4,7 @@ import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
+import pluginInventoryRemote from '@deepseek-ai/dsh-host-plugin-inventory/remote'
 import { PluginInventorySettingsTab, type PluginInventorySettingsTabInjected } from './PluginInventorySettingsTab.tsx'
 import {
   PluginMarketplaceSettingsTab,
@@ -33,7 +34,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 export const NS = 'settings.pluginInventory'
 
 /** Services required by the Settings registration and generated Remote face. */
-export const inject = ['slots', 'locale', 'connection', 'remote', 'remote.pluginInventory']
+export const inject = ['slots', 'locale', 'connection', 'remote']
 
 const GITHUB_TOKEN = 'GITHUB_TOKEN'
 
@@ -42,13 +43,19 @@ function marketplaceError(method: string, error: { readonly code: string; readon
 }
 
 /** Contribute the lazy inventory tab to the Plugins settings section. */
-export function apply(ctx: ClientContext): void {
+export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
+  const disposeRemote = await ctx.remote.$mount(pluginInventoryRemote)
+  const pluginInventory = ctx.get('remote.pluginInventory')
+  if (pluginInventory === undefined) {
+    await disposeRemote()
+    throw new Error('pluginInventory Remote namespace did not start')
+  }
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'ui-settings-plugin-inventory: dictionaries')
 
   const t = ctx.locale.bind(NS)
   const { api } = ctx.get('connection') as ConnectionHandle
   const list: PluginInventorySettingsTabInjected['list'] = async () => {
-    const result = await ctx.remote.pluginInventory.list()
+    const result = await pluginInventory.list()
     if (!result.ok) {
       throw new Error(`pluginInventory.list failed: ${result.error.code}: ${result.error.message}`)
     }
@@ -57,7 +64,7 @@ export function apply(ctx: ClientContext): void {
   const injected = (): PluginInventorySettingsTabInjected => ({ list })
 
   const readMarketplace = async (refresh: boolean): Promise<MarketplaceSnapshot> => {
-    const result = await ctx.remote.pluginInventory.marketplace({ refresh })
+    const result = await pluginInventory.marketplace({ refresh })
     if (!result.ok) throw marketplaceError('marketplace', result.error)
     return result.value
   }
@@ -67,7 +74,7 @@ export function apply(ctx: ClientContext): void {
   const retryMarketplace: PluginMarketplaceSettingsTabInjected['retryMarketplace'] = () =>
     marketplaceCache = readMarketplace(true)
   const install: PluginMarketplaceSettingsTabInjected['install'] = async (pluginId, catalogRevision) => {
-    const result = await ctx.remote.pluginInventory.installMarketplacePlugin({ pluginId, catalogRevision })
+    const result = await pluginInventory.installMarketplacePlugin({ pluginId, catalogRevision })
     if (!result.ok) throw marketplaceError('installMarketplacePlugin', result.error)
   }
   const describeGitHubCredential: PluginMarketplaceSettingsTabInjected['describeGitHubCredential'] = async () => {
@@ -81,12 +88,12 @@ export function apply(ctx: ClientContext): void {
     if (!response.result.ok) throw new Error(response.result.error.message)
   }
   const viewerStars: PluginMarketplaceSettingsTabInjected['viewerStars'] = async () => {
-    const result = await ctx.remote.pluginInventory.viewerStars()
+    const result = await pluginInventory.viewerStars()
     if (!result.ok) throw marketplaceError('viewerStars', result.error)
     return result.value.pluginIds
   }
   const setStar: PluginMarketplaceSettingsTabInjected['setStar'] = async (pluginId, starred) => {
-    const result = await ctx.remote.pluginInventory.setMarketplaceStar({ pluginId, starred })
+    const result = await pluginInventory.setMarketplaceStar({ pluginId, starred })
     if (!result.ok) throw marketplaceError('setMarketplaceStar', result.error)
   }
 
@@ -109,4 +116,5 @@ export function apply(ctx: ClientContext): void {
       setGitHubCredential, viewerStars, setStar,
     }),
   }, PluginMarketplaceSettingsTab))
+  return disposeRemote
 }

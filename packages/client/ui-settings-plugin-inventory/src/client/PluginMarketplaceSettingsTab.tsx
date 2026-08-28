@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import type { PluginMarketplaceSnapshot } from '@deepseek-ai/dsh-api-remotes/client'
+import type { PluginMarketplaceSnapshot } from '@deepseek-ai/dsh-host-plugin-inventory/types'
 import {
   IconDownloadOutline16,
   IconSearchOutline16,
